@@ -150,15 +150,25 @@ def fetch_all(token, params):
 # ================================================================
 # ФИЛЬТРЫ И ИСТОЧНИКИ
 # ================================================================
-ORGANIC = "ym:s:trafficSource=='organic'"
-YAN = f"{ORGANIC} AND ym:s:searchEngineRoot=='yandex'"
-GOO = f"{ORGANIC} AND ym:s:searchEngineRoot=='google'"
+# ВАЖНО: в API Метрики параметр attribution=... НЕ работает на обычных
+# дименшнах. Чтобы цифры совпали с UI (который использует «Последний
+# значимый переход с кросс-девайсом»), нужно использовать атрибут-
+# специфичные dim-ы: cross_device_last_significantTrafficSource вместо
+# trafficSource и т.п. Проверено на счётчике 18882175: совпадение 1-в-1.
+CD = "cross_device_last_significant"
+TS   = f"ym:s:{CD}TrafficSource"      # источник трафика (organic/direct/ad/...)
+SER  = f"ym:s:{CD}SearchEngineRoot"   # поисковик (yandex/google/...)
+SPH  = f"ym:s:{CD}SearchPhrase"       # поисковая фраза
+
+ORGANIC = f"{TS}=='organic'"
+YAN = f"{ORGANIC} AND {SER}=='yandex'"
+GOO = f"{ORGANIC} AND {SER}=='google'"
 
 def brand_part():
-    return "(" + " OR ".join(f"ym:s:searchPhrase=@'{t}'" for t in BRAND_TERMS) + ")"
+    return "(" + " OR ".join(f"{SPH}=@'{t}'" for t in BRAND_TERMS) + ")"
 
 def nonbrand_part():
-    return "(" + " AND ".join(f"ym:s:searchPhrase!@'{t}'" for t in BRAND_TERMS) + ")"
+    return "(" + " AND ".join(f"{SPH}!@'{t}'" for t in BRAND_TERMS) + ")"
 
 SOURCES = [
     ("org",      ORGANIC),
@@ -179,8 +189,22 @@ SHEET_META = {f"{src} {lvl}": (code, col2)
               for src, _ in SOURCES for lvl, code, col2 in LEVELS}
 
 # ================================================================
-# НОРМАЛИЗАЦИЯ URL
+# НОРМАЛИЗАЦИЯ URL И ДОМЕНОВ
 # ================================================================
+# Канонизация доменов из данных Метрики в вид, как в шаблоне Марии /
+# в настройках «Адрес сайта».  psbank.ru → www.psbank.ru.  Остальное
+# оставляем как есть.
+DOMAIN_CANON = {
+    'psbank.ru': 'www.psbank.ru',
+}
+# Порядок доменов в итоговой таблице (меньше = выше). Всё, чего нет
+# в списке, уходит в конец.
+DOMAIN_ORDER = ['www.psbank.ru', 'psb.ru']
+
+def canon_domain(raw: str) -> str:
+    d = (raw or '').strip().lower()
+    return DOMAIN_CANON.get(d, d)
+
 _URL_RE = re.compile(r'^https?://[^/]+(/.*)?$', re.IGNORECASE)
 
 def extract_path(raw: str) -> str:
@@ -203,18 +227,20 @@ def k_lvl12(p):
     if not s: return ""
     if len(s) == 1: return s[0]
     return f"{s[0]}/{s[1]}"
-def k_full(p): return f"https://{DOMAIN}{p}"
+def k_full(p, domain): return f"https://{domain}{p}"
 
 LEVEL_FN = {"lvl1": k_lvl1, "lvl12": k_lvl12, "full": k_full}
 
 # ================================================================
 # ВЫГРУЗКА ОДНОГО ИСТОЧНИКА ЗА НЕДЕЛЮ
 # ================================================================
+# Ключ строки в aggregate — кортеж (domain, key).
+# Domain берётся из данных и канонизируется (psbank.ru -> www.psbank.ru).
 def fetch_source_week(token, src_filter, mon: date, sun: date):
     params = {
         "ids": COUNTER_ID,
         "metrics": "ym:s:visits",
-        "dimensions": "ym:s:startURLPath",
+        "dimensions": "ym:s:startURLDomain,ym:s:startURLPath",
         "filters": src_filter,
         "date1": mon.isoformat(),
         "date2": sun.isoformat(),
@@ -224,12 +250,20 @@ def fetch_source_week(token, src_filter, mon: date, sun: date):
     }
     rows = fetch_all(token, params)
     agg = {"lvl1": {}, "lvl12": {}, "full": {}}
+    allowed = set(DOMAIN_ORDER)   # только продовые домены
     for r in rows:
-        path = extract_path(r["dimensions"][0].get("name") or "")
+        domain = canon_domain(r["dimensions"][0].get("name") or "")
+        if domain not in allowed:
+            continue   # стейджи/релизы/прочий мусор — выкидываем
+        path = extract_path(r["dimensions"][1].get("name") or "")
         v = int(r["metrics"][0] or 0)
         for code, fn in LEVEL_FN.items():
-            k = fn(path)
-            agg[code][k] = agg[code].get(k, 0) + v
+            if code == "full":
+                k = fn(path, domain)
+            else:
+                k = fn(path)
+            key = (domain, k)
+            agg[code][key] = agg[code].get(key, 0) + v
     return agg, len(rows)
 
 # ================================================================
@@ -277,6 +311,14 @@ def sorted_week_labels(data):
         return (int(y), int(m), int(d))
     return sorted(labels, key=key)
 
+def sort_keys(rows, totals):
+    """Сортировка (domain, key): сначала по порядку доменов из DOMAIN_ORDER,
+    внутри каждого домена — по убыванию суммы визитов."""
+    def dom_rank(dom):
+        try: return DOMAIN_ORDER.index(dom)
+        except ValueError: return 99
+    return sorted(rows.keys(), key=lambda k: (dom_rank(k[0]), -totals.get(k, 0)))
+
 def build_xlsx(data, out_path: Path):
     wb = Workbook()
     wb.remove(wb.active)
@@ -291,15 +333,16 @@ def build_xlsx(data, out_path: Path):
             c.alignment = Alignment(horizontal="center")
         rows = data.get(name, {})
         totals = {k: sum(v.values()) for k, v in rows.items()}
-        keys = sorted(rows.keys(), key=lambda k: -totals.get(k, 0))
-        for ri, k in enumerate(keys, 2):
-            ws.cell(row=ri, column=1, value=DOMAIN)
+        keys = sort_keys(rows, totals)
+        for ri, (dom, k) in enumerate(keys, 2):
+            ws.cell(row=ri, column=1, value=dom)
             ws.cell(row=ri, column=2, value=k)
+            wmap = rows[(dom, k)]
             for ci, lab in enumerate(labels, 3):
-                v = rows[k].get(lab)
+                v = wmap.get(lab)
                 if v:
                     ws.cell(row=ri, column=ci, value=v)
-        ws.column_dimensions["A"].width = 15
+        ws.column_dimensions["A"].width = 18
         ws.column_dimensions["B"].width = 55 if lvl_code == "full" else 35
         for ci in range(3, 3 + len(labels)):
             ws.column_dimensions[get_column_letter(ci)].width = 12
@@ -390,12 +433,13 @@ def push_to_gsheet(sheet_id, data):
 
         rows = data.get(name, {})
         totals = {k: sum(v.values()) for k, v in rows.items()}
-        keys = sorted(rows.keys(), key=lambda k: -totals.get(k, 0))
+        keys = sort_keys(rows, totals)
         matrix = [["domain", col2] + labels]
-        for k in keys:
-            row = [DOMAIN, k]
+        for (dom, k) in keys:
+            row = [dom, k]
+            wmap = rows[(dom, k)]
             for lab in labels:
-                v = rows[k].get(lab)
+                v = wmap.get(lab)
                 row.append(v if v else "")
             matrix.append(row)
         needed_cols = len(matrix[0])
