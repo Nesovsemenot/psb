@@ -1,0 +1,8 @@
+*.xlsx
+cron.log
+__pycache__/
+*.pyc
+oauth_credentials.json
+oauth_token.json
+metrika_token.txt
+.env
